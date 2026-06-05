@@ -11,8 +11,10 @@ func TestNormalizeRoute(t *testing.T) {
 	if route := normalizeRoute("/v1/catalog/products/prod_headphones"); route != "/v1/catalog/products/:productId" {
 		t.Fatalf("unexpected route: %s", route)
 	}
-
 	if route := normalizeRoute("/v1/orders/ord_mock_002"); route != "/v1/orders/:orderId" {
+		t.Fatalf("unexpected route: %s", route)
+	}
+	if route := normalizeRoute("/v1/reservations/rsv_mock_002/confirm"); route != "/v1/reservations/:reservationId" {
 		t.Fatalf("unexpected route: %s", route)
 	}
 }
@@ -20,11 +22,9 @@ func TestNormalizeRoute(t *testing.T) {
 func TestWriteJSON(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writeJSON(recorder, http.StatusCreated, map[string]string{"status": "accepted"})
-
 	if recorder.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d", recorder.Code)
 	}
-
 	var payload map[string]string
 	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("invalid json response: %v", err)
@@ -49,6 +49,15 @@ func TestMustEnv(t *testing.T) {
 	}
 	if value != "postgres://demo" {
 		t.Fatalf("unexpected env value: %s", value)
+	}
+}
+
+func TestHelpers(t *testing.T) {
+	if roundUSD(12.345) != 12.35 {
+		t.Fatalf("unexpected roundUSD result")
+	}
+	if minInt(2, 3) != 2 || maxInt(2, 3) != 3 {
+		t.Fatalf("unexpected min/max results")
 	}
 }
 
