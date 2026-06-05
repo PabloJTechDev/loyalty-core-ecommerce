@@ -66,3 +66,13 @@ func TestSeededData(t *testing.T) {
 		t.Fatal("expected seeded ecommerce data")
 	}
 }
+
+func TestDecodePayload(t *testing.T) {
+	payload, err := decodePayload[map[string]string]([]byte(`{"status":"ok"}`))
+	if err != nil {
+		t.Fatalf("expected decode ok, got %v", err)
+	}
+	if payload["status"] != "ok" {
+		t.Fatalf("unexpected payload: %v", payload)
+	}
+}

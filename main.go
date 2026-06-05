@@ -365,6 +365,7 @@ func (a *app) routes() http.Handler {
 			writeJSON(w, http.StatusNotFound, map[string]string{"status": "not_found", "path": r.URL.Path})
 		}
 	})
+	mux.HandleFunc("/v1/orders/", a.handleGetOrderByID)
 
 	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		startedAt := time.Now()
@@ -696,6 +697,40 @@ func (a *app) handleListOrders(response http.ResponseWriter, request *http.Reque
 		return
 	}
 	writeJSON(response, http.StatusOK, map[string]any{"total": len(items), "items": items})
+}
+
+func (a *app) handleGetOrderByID(response http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		writeJSON(response, http.StatusNotFound, map[string]string{"status": "not_found", "path": request.URL.Path})
+		return
+	}
+
+	orderID := strings.TrimSpace(strings.TrimPrefix(request.URL.Path, "/v1/orders/"))
+	if orderID == "" || strings.Contains(orderID, "/") {
+		writeJSON(response, http.StatusNotFound, map[string]string{"status": "not_found", "path": request.URL.Path})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+	defer cancel()
+
+	var payload []byte
+	if err := a.db.QueryRow(ctx, `SELECT payload FROM ecommerce_order_snapshots WHERE order_id = $1`, orderID).Scan(&payload); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeJSON(response, http.StatusNotFound, map[string]string{"status": "not_found", "orderId": orderID})
+			return
+		}
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+
+	order, err := decodePayload[orderRecord](payload)
+	if err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "payload_decode_failed"})
+		return
+	}
+
+	writeJSON(response, http.StatusOK, order)
 }
 
 func (a *app) handleCreateOrder(response http.ResponseWriter, request *http.Request) {
