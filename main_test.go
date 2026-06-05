@@ -41,8 +41,19 @@ func TestGetPortFallback(t *testing.T) {
 	}
 }
 
+func TestMustEnv(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://demo")
+	value, err := mustEnv("DATABASE_URL")
+	if err != nil {
+		t.Fatalf("expected env value, got error: %v", err)
+	}
+	if value != "postgres://demo" {
+		t.Fatalf("unexpected env value: %s", value)
+	}
+}
+
 func TestSeededData(t *testing.T) {
-	if len(products) == 0 || len(orders) == 0 || len(reservations) == 0 {
+	if len(seedProducts) == 0 || len(seedQuotes) == 0 || len(seedReservations) == 0 || len(seedOrders) == 0 {
 		t.Fatal("expected seeded ecommerce data")
 	}
 }

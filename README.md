@@ -10,7 +10,7 @@ Modelar capacidades de ecommerce/redemption:
 - lifecycle de órdenes
 
 ## Estado
-Bootstrap funcional con contratos mock mínimos para catálogo, quotes, reservas y órdenes.
+Servicio Go con persistencia real en Postgres para catálogo, quotes seed, reservas seed y órdenes seed.
 
 ## Endpoints
 - `GET /health`
@@ -20,7 +20,25 @@ Bootstrap funcional con contratos mock mínimos para catálogo, quotes, reservas
 - `GET /v1/reservations`
 - `GET /v1/orders`
 
+## Persistencia
+Este core usa Postgres como storage real.
+Por ahora mantiene contratos de lectura y seeds persistidos en tablas propias de ecommerce:
+- `ecommerce_catalog_products`
+- `ecommerce_cart_quotes`
+- `ecommerce_reservation_snapshots`
+- `ecommerce_order_snapshots`
+
+## Environment
+```bash
+cp .env.example .env
+```
+
+Variables principales:
+- `PORT=3006`
+- `APP_ENV=development`
+- `DATABASE_URL=postgresql://loyalty_app:loyalty_app_dev_2026@127.0.0.1:5432/loyalty_platform`
+
 ## Notas técnicas
-- Implementación Go stdlib + Prometheus
-- Sin persistencia todavía; usa memoria/mock para bootstrap
-- Pensado para evolucionar luego hacia pricing, reservas y órdenes con persistencia real
+- Implementación Go stdlib + Prometheus + pgx/pgxpool
+- Usa la misma instancia Postgres actual, pero con ownership separado en tablas de ecommerce
+- Deja lista la base para mover después reserve / confirm / cancel / place-order al core

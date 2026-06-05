@@ -1,15 +1,20 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -67,6 +72,10 @@ func init() {
 	)
 }
 
+type app struct {
+	db *pgxpool.Pool
+}
+
 type writer struct {
 	http.ResponseWriter
 	status int
@@ -81,8 +90,8 @@ type healthResponse struct {
 	Status   string `json:"status"`
 	Service  string `json:"service"`
 	Storage  string `json:"storage"`
-	Products int    `json:"products"`
-	Orders   int    `json:"orders"`
+	Products int32  `json:"products"`
+	Orders   int32  `json:"orders"`
 }
 
 type catalogProduct struct {
@@ -127,6 +136,123 @@ type orderSnapshot struct {
 	CreatedAt      time.Time `json:"createdAt"`
 }
 
+type quoteSeed struct {
+	QuoteID    string
+	Payload    cartQuote
+	CreatedAt  time.Time
+}
+
+type reservationSeed struct {
+	ReservationID string
+	Payload       reservationState
+	CreatedAt     time.Time
+}
+
+type orderSeed struct {
+	OrderID   string
+	Payload   orderSnapshot
+	CreatedAt time.Time
+}
+
+var seedProducts = []catalogProduct{
+	{ProductID: "prod_headphones", Name: "Headphones Pro", CategoryID: "electronics", CategoryName: "Electronics", PriceUSD: 129, PointsFrom: 8900, EligibilityTag: "mixed-checkout"},
+	{ProductID: "prod_backpack", Name: "Travel Backpack", CategoryID: "lifestyle", CategoryName: "Lifestyle", PriceUSD: 59, PointsFrom: 4100, EligibilityTag: "starter-redemption"},
+	{ProductID: "prod_watch", Name: "Smart Watch", CategoryID: "electronics", CategoryName: "Electronics", PriceUSD: 189, PointsFrom: 12200, EligibilityTag: "premium-redemption"},
+}
+
+var seedQuotes = []quoteSeed{
+	{
+		QuoteID: "quote_seed_001",
+		Payload: cartQuote{
+			Currency:                   "USD",
+			ItemCount:                  3,
+			SubtotalUSD:                247,
+			MaxRedeemablePoints:        7410,
+			PayableUSDAfterMaxRedemion: 172.9,
+			Items: []quoteLine{
+				{ProductID: "prod_headphones", Quantity: 1, UnitPriceUSD: 129, LineSubtotalUSD: 129},
+				{ProductID: "prod_backpack", Quantity: 2, UnitPriceUSD: 59, LineSubtotalUSD: 118},
+			},
+		},
+		CreatedAt: time.Date(2026, 6, 5, 10, 0, 0, 0, time.UTC),
+	},
+}
+
+var seedReservations = []reservationSeed{
+	{
+		ReservationID: "rsv_mock_002",
+		Payload: reservationState{ReservationID: "rsv_mock_002", Status: "confirmed", RequestedPts: 2000, CoveredUSD: 20, PayableUSD: 109},
+		CreatedAt:     time.Date(2026, 6, 5, 10, 15, 0, 0, time.UTC),
+	},
+}
+
+var seedOrders = []orderSeed{
+	{
+		OrderID:   "ord_mock_002",
+		Payload:   orderSnapshot{OrderID: "ord_mock_002", Status: "placed", PayableUSD: 109, ReservedPoints: 2000, CreatedAt: time.Date(2026, 6, 5, 10, 30, 0, 0, time.UTC)},
+		CreatedAt: time.Date(2026, 6, 5, 10, 30, 0, 0, time.UTC),
+	},
+	{
+		OrderID:   "ord_mock_001",
+		Payload:   orderSnapshot{OrderID: "ord_mock_001", Status: "placed", PayableUSD: 44, ReservedPoints: 1500, CreatedAt: time.Date(2026, 6, 4, 18, 0, 0, 0, time.UTC)},
+		CreatedAt: time.Date(2026, 6, 4, 18, 0, 0, 0, time.UTC),
+	},
+}
+
+func main() {
+	ctx := context.Background()
+	databaseURL, err := mustEnv("DATABASE_URL")
+	if err != nil {
+		log.Fatalf("Failed to start core-ecommerce: %v", err)
+	}
+
+	port := getPort()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		log.Fatalf("Failed to connect to database: %v", err)
+	}
+	defer pool.Close()
+
+	app := &app{db: pool}
+	if err := app.initDB(ctx); err != nil {
+		log.Fatalf("Failed to initialize database: %v", err)
+	}
+
+	server := &http.Server{
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           app.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	go func() {
+		logEvent("service.started", logFields{
+			"port":    port,
+			"storage": "postgres",
+		})
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("graceful shutdown error: %v", err)
+	}
+}
+
+func mustEnv(key string) (string, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return "", fmt.Errorf("%s is required", key)
+	}
+	return value, nil
+}
+
 func getPort() int {
 	portValue := strings.TrimSpace(os.Getenv("PORT"))
 	if portValue == "" {
@@ -159,101 +285,302 @@ func statusClass(statusCode int) string {
 	return fmt.Sprintf("%dxx", statusCode/100)
 }
 
-func withMetrics(route string, handler http.HandlerFunc) http.HandlerFunc {
-	return func(response http.ResponseWriter, request *http.Request) {
-		startedAt := time.Now()
-		wrapped := &writer{ResponseWriter: response, status: http.StatusOK}
-		handler(wrapped, request)
-
-		labels := prometheus.Labels{
-			"method":       request.Method,
-			"route":        normalizeRoute(route),
-			"status_class": statusClass(wrapped.status),
-			"status_code":  strconv.Itoa(wrapped.status),
-		}
-		coreHTTPRequestsTotal.With(labels).Inc()
-		coreHTTPRequestDurationSeconds.With(labels).Observe(time.Since(startedAt).Seconds())
-	}
-}
-
 func writeJSON(response http.ResponseWriter, status int, payload any) {
 	response.Header().Set("Content-Type", "application/json")
 	response.WriteHeader(status)
 	_ = json.NewEncoder(response).Encode(payload)
 }
 
-var products = []catalogProduct{
-	{ProductID: "prod_headphones", Name: "Headphones Pro", CategoryID: "electronics", CategoryName: "Electronics", PriceUSD: 129, PointsFrom: 8900, EligibilityTag: "mixed-checkout"},
-	{ProductID: "prod_backpack", Name: "Travel Backpack", CategoryID: "lifestyle", CategoryName: "Lifestyle", PriceUSD: 59, PointsFrom: 4100, EligibilityTag: "starter-redemption"},
-	{ProductID: "prod_watch", Name: "Smart Watch", CategoryID: "electronics", CategoryName: "Electronics", PriceUSD: 189, PointsFrom: 12200, EligibilityTag: "premium-redemption"},
+func decodePayload[T any](bytes []byte) (T, error) {
+	var payload T
+	err := json.Unmarshal(bytes, &payload)
+	return payload, err
 }
 
-var quotes = []cartQuote{
-	{
-		Currency:                   "USD",
-		ItemCount:                  3,
-		SubtotalUSD:                247,
-		MaxRedeemablePoints:        7410,
-		PayableUSDAfterMaxRedemion: 172.9,
-		Items: []quoteLine{
-			{ProductID: "prod_headphones", Quantity: 1, UnitPriceUSD: 129, LineSubtotalUSD: 129},
-			{ProductID: "prod_backpack", Quantity: 2, UnitPriceUSD: 59, LineSubtotalUSD: 118},
-		},
-	},
-}
-
-var reservations = []reservationState{
-	{ReservationID: "rsv_mock_002", Status: "confirmed", RequestedPts: 2000, CoveredUSD: 20, PayableUSD: 109},
-}
-
-var orders = []orderSnapshot{
-	{OrderID: "ord_mock_002", Status: "placed", PayableUSD: 109, ReservedPoints: 2000, CreatedAt: time.Date(2026, 6, 5, 10, 30, 0, 0, time.UTC)},
-	{OrderID: "ord_mock_001", Status: "placed", PayableUSD: 44, ReservedPoints: 1500, CreatedAt: time.Date(2026, 6, 4, 18, 0, 0, 0, time.UTC)},
-}
-
-func main() {
-	port := getPort()
+func (a *app) routes() http.Handler {
 	mux := http.NewServeMux()
-
 	mux.Handle("/metrics", promhttp.HandlerFor(metricsRegistry, promhttp.HandlerOpts{}))
-	mux.HandleFunc("/health", withMetrics("/health", func(response http.ResponseWriter, request *http.Request) {
-		writeJSON(response, http.StatusOK, healthResponse{
-			Status:   "ok",
-			Service:  "loyalty-core-ecommerce",
-			Storage:  "mock-memory",
-			Products: len(products),
-			Orders:   len(orders),
-		})
-	}))
+	mux.HandleFunc("/health", a.handleHealth)
+	mux.HandleFunc("/v1/catalog/products", a.handleListProducts)
+	mux.HandleFunc("/v1/cart/quotes", a.handleListQuotes)
+	mux.HandleFunc("/v1/reservations", a.handleListReservations)
+	mux.HandleFunc("/v1/orders", a.handleListOrders)
 
-	mux.HandleFunc("/v1/catalog/products", withMetrics("/v1/catalog/products", func(response http.ResponseWriter, request *http.Request) {
-		writeJSON(response, http.StatusOK, map[string]any{"total": len(products), "items": products})
-	}))
+	return http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		startedAt := time.Now()
+		wrapped := &writer{ResponseWriter: response, status: http.StatusOK}
+		mux.ServeHTTP(wrapped, request)
 
-	mux.HandleFunc("/v1/cart/quotes", withMetrics("/v1/cart/quotes", func(response http.ResponseWriter, request *http.Request) {
-		writeJSON(response, http.StatusOK, map[string]any{"total": len(quotes), "items": quotes})
-	}))
-
-	mux.HandleFunc("/v1/reservations", withMetrics("/v1/reservations", func(response http.ResponseWriter, request *http.Request) {
-		writeJSON(response, http.StatusOK, map[string]any{"total": len(reservations), "items": reservations})
-	}))
-
-	mux.HandleFunc("/v1/orders", withMetrics("/v1/orders", func(response http.ResponseWriter, request *http.Request) {
-		writeJSON(response, http.StatusOK, map[string]any{"total": len(orders), "items": orders})
-	}))
-
-	server := &http.Server{
-		Addr:              fmt.Sprintf(":%d", port),
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	logEvent("service.started", logFields{
-		"port":    port,
-		"storage": "mock-memory",
+		labels := prometheus.Labels{
+			"method":       request.Method,
+			"route":        normalizeRoute(request.URL.Path),
+			"status_class": statusClass(wrapped.status),
+			"status_code":  strconv.Itoa(wrapped.status),
+		}
+		coreHTTPRequestsTotal.With(labels).Inc()
+		coreHTTPRequestDurationSeconds.With(labels).Observe(time.Since(startedAt).Seconds())
 	})
+}
 
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("server error: %v", err)
+func (a *app) initDB(ctx context.Context) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS ecommerce_catalog_products (
+			product_id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			category_id TEXT NOT NULL,
+			category_name TEXT NOT NULL,
+			price_usd NUMERIC(10,2) NOT NULL,
+			points_from INTEGER NOT NULL,
+			eligibility_tag TEXT NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS ecommerce_cart_quotes (
+			quote_id TEXT PRIMARY KEY,
+			payload JSONB NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS ecommerce_reservation_snapshots (
+			reservation_id TEXT PRIMARY KEY,
+			payload JSONB NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS ecommerce_order_snapshots (
+			order_id TEXT PRIMARY KEY,
+			payload JSONB NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
 	}
+
+	for _, statement := range statements {
+		if _, err := a.db.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+
+	for _, product := range seedProducts {
+		if _, err := a.db.Exec(ctx, `INSERT INTO ecommerce_catalog_products (
+			product_id, name, category_id, category_name, price_usd, points_from, eligibility_tag, created_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		ON CONFLICT (product_id) DO UPDATE SET
+			name = EXCLUDED.name,
+			category_id = EXCLUDED.category_id,
+			category_name = EXCLUDED.category_name,
+			price_usd = EXCLUDED.price_usd,
+			points_from = EXCLUDED.points_from,
+			eligibility_tag = EXCLUDED.eligibility_tag`,
+			product.ProductID,
+			product.Name,
+			product.CategoryID,
+			product.CategoryName,
+			product.PriceUSD,
+			product.PointsFrom,
+			product.EligibilityTag,
+			time.Now().UTC(),
+		); err != nil {
+			return err
+		}
+	}
+
+	for _, quote := range seedQuotes {
+		payload, err := json.Marshal(quote.Payload)
+		if err != nil {
+			return err
+		}
+		if _, err := a.db.Exec(ctx, `INSERT INTO ecommerce_cart_quotes (quote_id, payload, created_at)
+		VALUES ($1,$2::jsonb,$3)
+		ON CONFLICT (quote_id) DO UPDATE SET payload = EXCLUDED.payload`, quote.QuoteID, string(payload), quote.CreatedAt); err != nil {
+			return err
+		}
+	}
+
+	for _, reservation := range seedReservations {
+		payload, err := json.Marshal(reservation.Payload)
+		if err != nil {
+			return err
+		}
+		if _, err := a.db.Exec(ctx, `INSERT INTO ecommerce_reservation_snapshots (reservation_id, payload, created_at)
+		VALUES ($1,$2::jsonb,$3)
+		ON CONFLICT (reservation_id) DO UPDATE SET payload = EXCLUDED.payload`, reservation.ReservationID, string(payload), reservation.CreatedAt); err != nil {
+			return err
+		}
+	}
+
+	for _, order := range seedOrders {
+		payload, err := json.Marshal(order.Payload)
+		if err != nil {
+			return err
+		}
+		if _, err := a.db.Exec(ctx, `INSERT INTO ecommerce_order_snapshots (order_id, payload, created_at)
+		VALUES ($1,$2::jsonb,$3)
+		ON CONFLICT (order_id) DO UPDATE SET payload = EXCLUDED.payload`, order.OrderID, string(payload), order.CreatedAt); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (a *app) handleHealth(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), 3*time.Second)
+	defer cancel()
+
+	result := healthResponse{
+		Status:  "ok",
+		Service: "loyalty-core-ecommerce",
+		Storage: "postgres",
+	}
+
+	queries := []struct {
+		query  string
+		target *int32
+	}{
+		{query: `SELECT COUNT(*)::int FROM ecommerce_catalog_products`, target: &result.Products},
+		{query: `SELECT COUNT(*)::int FROM ecommerce_order_snapshots`, target: &result.Orders},
+	}
+
+	for _, item := range queries {
+		if err := a.db.QueryRow(ctx, item.query).Scan(item.target); err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]any{
+				"status":  "error",
+				"service": "loyalty-core-ecommerce",
+				"message": "database_unavailable",
+			})
+			return
+		}
+	}
+
+	writeJSON(response, http.StatusOK, result)
+}
+
+func (a *app) handleListProducts(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := a.db.Query(ctx, `SELECT product_id, name, category_id, category_name, price_usd, points_from, eligibility_tag
+		FROM ecommerce_catalog_products
+		ORDER BY category_name ASC, name ASC`)
+	if err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+	defer rows.Close()
+
+	items := make([]catalogProduct, 0)
+	for rows.Next() {
+		var item catalogProduct
+		if err := rows.Scan(&item.ProductID, &item.Name, &item.CategoryID, &item.CategoryName, &item.PriceUSD, &item.PointsFrom, &item.EligibilityTag); err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+			return
+		}
+		items = append(items, item)
+	}
+
+	if err := rows.Err(); err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+
+	writeJSON(response, http.StatusOK, map[string]any{"total": len(items), "items": items})
+}
+
+func (a *app) handleListQuotes(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := a.db.Query(ctx, `SELECT payload FROM ecommerce_cart_quotes ORDER BY created_at DESC`)
+	if err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+	defer rows.Close()
+
+	items := make([]cartQuote, 0)
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+			return
+		}
+		quote, err := decodePayload[cartQuote](payload)
+		if err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "payload_decode_failed"})
+			return
+		}
+		items = append(items, quote)
+	}
+
+	if err := rows.Err(); err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+
+	writeJSON(response, http.StatusOK, map[string]any{"total": len(items), "items": items})
+}
+
+func (a *app) handleListReservations(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := a.db.Query(ctx, `SELECT payload FROM ecommerce_reservation_snapshots ORDER BY created_at DESC`)
+	if err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+	defer rows.Close()
+
+	items := make([]reservationState, 0)
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+			return
+		}
+		reservation, err := decodePayload[reservationState](payload)
+		if err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "payload_decode_failed"})
+			return
+		}
+		items = append(items, reservation)
+	}
+
+	if err := rows.Err(); err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+
+	writeJSON(response, http.StatusOK, map[string]any{"total": len(items), "items": items})
+}
+
+func (a *app) handleListOrders(response http.ResponseWriter, request *http.Request) {
+	ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+	defer cancel()
+
+	rows, err := a.db.Query(ctx, `SELECT payload FROM ecommerce_order_snapshots ORDER BY created_at DESC`)
+	if err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+	defer rows.Close()
+
+	items := make([]orderSnapshot, 0)
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+			return
+		}
+		order, err := decodePayload[orderSnapshot](payload)
+		if err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "payload_decode_failed"})
+			return
+		}
+		items = append(items, order)
+	}
+
+	if err := rows.Err(); err != nil {
+		writeJSON(response, http.StatusInternalServerError, map[string]string{"status": "error", "message": "database_unavailable"})
+		return
+	}
+
+	writeJSON(response, http.StatusOK, map[string]any{"total": len(items), "items": items})
 }
